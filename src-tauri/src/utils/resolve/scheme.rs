@@ -38,25 +38,34 @@ pub(super) async fn resolve_scheme(param: &str) -> Result<()> {
     Ok(())
 }
 
+// Modified: robustly extract subscription url and name from query_pairs
 fn extract_subscription_info(link_parsed: &Url) -> Option<(std::string::String, Option<String>)> {
     if !matches!(link_parsed.scheme(), "clash" | "clash-verge") {
         return None;
     }
 
-    let name = link_parsed
-        .query_pairs()
-        .find(|(key, _)| key == "name")
-        .map(|(_, value)| value.into_owned().into());
-    let url = extract_subscription_url(link_parsed)?;
-    Some((url, name))
-}
+    let mut name = None;
+    let mut url = None;
 
-fn extract_subscription_url(link_parsed: &Url) -> Option<std::string::String> {
-    let query = link_parsed.query()?;
-    let prefix = "url=";
-    let pos = query.find(prefix)?;
-    let raw_url = query[pos + prefix.len()..].trim();
-    Some(decode_subscription_url(raw_url))
+    for (key, value) in link_parsed.query_pairs() {
+        match key.as_ref() {
+            "name" => {
+                let trimmed = value.trim();
+                if !trimmed.is_empty() {
+                    name = Some(trimmed.into());
+                }
+            }
+            "url" => {
+                let decoded = decode_subscription_url(&value);
+                if !decoded.trim().is_empty() {
+                    url = Some(decoded);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    url.map(|u| (u, name))
 }
 
 fn decode_subscription_url(raw_url: &str) -> std::string::String {
@@ -155,5 +164,46 @@ async fn refresh_core_config() {
             logging!(error, Type::Config, "Apply config error: {}", err);
             handle::Handle::notice_message("update_failed", format!("{err}"));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_extract_subscription_info_url_first() {
+        let raw = "clash://install-config?url=https%3A%2F%2Fdydoc.yuncatdy.top%2Fnews%2Fsearch%2Fheadlines%2Ftechnology-updates%2Fapi%2Fa885cb55d452158079b38be6e8bfd95b&name=cloud.yuncat.net";
+        let parsed = Url::parse(raw).unwrap();
+        let (url, name) = extract_subscription_info(&parsed).unwrap();
+        assert_eq!(url, "https://dydoc.yuncatdy.top/news/search/headlines/technology-updates/api/a885cb55d452158079b38be6e8bfd95b");
+        assert_eq!(name.as_deref(), Some("cloud.yuncat.net"));
+    }
+
+    #[test]
+    fn test_extract_subscription_info_chinese_name() {
+        let raw = "clash://install-config?url=https%3A%2F%2Fdydoc.yuncatdy.top%2Fnews%2Fsearch%2Fheadlines%2Ftechnology-updates%2Fapi%2Fa885cb55d452158079b38be6e8bfd95b&name=%E5%AE%98%E7%BD%91";
+        let parsed = Url::parse(raw).unwrap();
+        let (url, name) = extract_subscription_info(&parsed).unwrap();
+        assert_eq!(url, "https://dydoc.yuncatdy.top/news/search/headlines/technology-updates/api/a885cb55d452158079b38be6e8bfd95b");
+        assert_eq!(name.as_deref(), Some("官网"));
+    }
+
+    #[test]
+    fn test_extract_subscription_info_name_first() {
+        let raw = "clash-verge://install-config?name=官网&url=https%3A%2F%2Fexample.com%2Fsub";
+        let parsed = Url::parse(raw).unwrap();
+        let (url, name) = extract_subscription_info(&parsed).unwrap();
+        assert_eq!(url, "https://example.com/sub");
+        assert_eq!(name.as_deref(), Some("官网"));
+    }
+
+    #[test]
+    fn test_extract_subscription_info_no_name() {
+        let raw = "clash://install-config?url=https%3A%2F%2Fexample.com%2Fsub";
+        let parsed = Url::parse(raw).unwrap();
+        let (url, name) = extract_subscription_info(&parsed).unwrap();
+        assert_eq!(url, "https://example.com/sub");
+        assert_eq!(name, None);
     }
 }
