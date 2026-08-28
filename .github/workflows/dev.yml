@@ -101,9 +101,9 @@ jobs:
 
       - name: Install Node
         if: github.event.inputs[matrix.input] == 'true'
-        uses: actions/setup-node@v6
+        uses: actions/setup-node@v7
         with:
-          node-version: '24.18.0'
+          node-version: '24.19.0'
           cache: 'pnpm'
 
       - name: Pnpm Cache
@@ -135,7 +135,7 @@ jobs:
 
       - name: Tauri build
         if: github.event.inputs[matrix.input] == 'true'
-        uses: tauri-apps/tauri-action@v0
+        uses: tauri-apps/tauri-action@v1
         env:
           NODE_OPTIONS: '--max_old_space_size=4096'
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
