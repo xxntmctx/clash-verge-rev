@@ -1,4 +1,4 @@
-import { Context, createContext, use } from 'react'
+import { Context, createContext, use, useEffect } from 'react'
 import { BaseConfig, Rule, RuleProvider } from 'tauri-plugin-mihomo-api'
 
 import type { ProxyViewV1 } from '@/types/proxy-view'
@@ -26,10 +26,6 @@ export interface SystemContextType {
   systemProxyAddress: string
 }
 
-export interface UptimeContextType {
-  uptime: number
-}
-
 export interface CoreDataStatusContextType {
   isCoreDataPending: boolean
 }
@@ -43,13 +39,14 @@ export interface RefreshersContextType {
   refreshAll: () => Promise<unknown>
 }
 
-export const ProxiesContext = createContext<ProxiesContextType | null>(null)
+export const ProxiesContext = createContext<
+  (ProxiesContextType & { registerConsumer: () => () => void }) | null
+>(null)
 export const RulesContext = createContext<RulesContextType | null>(null)
 export const ClashConfigContext = createContext<ClashConfigContextType | null>(
   null,
 )
 export const SystemContext = createContext<SystemContextType | null>(null)
-export const UptimeContext = createContext<UptimeContextType | null>(null)
 export const CoreDataStatusContext =
   createContext<CoreDataStatusContextType | null>(null)
 export const RefreshersContext = createContext<RefreshersContextType | null>(
@@ -62,8 +59,16 @@ const useCtx = <T>(ctx: Context<T | null>, hookName: string): T => {
   return v
 }
 
-export const useProxiesData = (): ProxiesContextType =>
-  useCtx(ProxiesContext, 'useProxiesData')
+export const useProxiesData = (active = true): ProxiesContextType => {
+  const data = useCtx(ProxiesContext, 'useProxiesData')
+  const { registerConsumer } = data
+
+  useEffect(() => {
+    if (active) return registerConsumer()
+  }, [active, registerConsumer])
+
+  return data
+}
 
 export const useRulesData = () => {
   const { rules, ruleProviders } = useCtx(RulesContext, 'useRulesData')
@@ -79,9 +84,6 @@ export const useClashConfigData = (): ClashConfigContextType =>
 
 export const useSystemData = (): SystemContextType =>
   useCtx(SystemContext, 'useSystemData')
-
-export const useUptimeData = (): UptimeContextType =>
-  useCtx(UptimeContext, 'useUptimeData')
 
 export const useAppRefreshers = (): RefreshersContextType =>
   useCtx(RefreshersContext, 'useAppRefreshers')

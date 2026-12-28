@@ -7,14 +7,31 @@ interface ICompressedDataPoint {
 
 const pad2 = (value: number) => value.toString().padStart(2, '0')
 
+const TIME_LABEL_CACHE_LIMIT = 1024
+const hourMinuteLabels = new Map<number, string>()
+const minuteSecondLabels = new Map<number, string>()
+
 export const formatTrafficHourMinute = (timestamp: number) => {
+  const cached = hourMinuteLabels.get(timestamp)
+  if (cached !== undefined) return cached
+
   const date = new Date(timestamp)
-  return `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  const label = `${pad2(date.getHours())}:${pad2(date.getMinutes())}`
+  if (hourMinuteLabels.size >= TIME_LABEL_CACHE_LIMIT) hourMinuteLabels.clear()
+  hourMinuteLabels.set(timestamp, label)
+  return label
 }
 
 export const formatTrafficMinuteSecond = (timestamp: number) => {
+  const cached = minuteSecondLabels.get(timestamp)
+  if (cached !== undefined) return cached
+
   const date = new Date(timestamp)
-  return `${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+  const label = `${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`
+  if (minuteSecondLabels.size >= TIME_LABEL_CACHE_LIMIT)
+    minuteSecondLabels.clear()
+  minuteSecondLabels.set(timestamp, label)
+  return label
 }
 
 export const formatTrafficName = (timestamp: number) => {
@@ -24,20 +41,44 @@ export const formatTrafficName = (timestamp: number) => {
   )}`
 }
 
+export const isSameTrafficData = (
+  current: ITrafficDataPoint[],
+  next: ITrafficDataPoint[],
+) => {
+  if (current === next) return true
+  if (current.length !== next.length) return false
+
+  for (let i = 0; i < current.length; i++) {
+    const currentPoint = current[i]
+    const nextPoint = next[i]
+
+    if (
+      currentPoint.timestamp !== nextPoint.timestamp ||
+      currentPoint.up !== nextPoint.up ||
+      currentPoint.down !== nextPoint.down
+    ) {
+      return false
+    }
+  }
+
+  return true
+}
+
 export class TrafficDataSampler {
   private rawBuffer: ITrafficDataPoint[] = []
   private rawHead = 0
   private compressedBuffer: ICompressedDataPoint[] = []
   private compressedHead = 0
   private compressionQueue: ITrafficDataPoint[] = []
+  private version = 0
 
   constructor(private config: ISamplingConfig) {}
 
   addDataPoint(point: ITrafficDataPoint) {
+    this.version++
     this.rawBuffer.push(point)
 
     const rawCutoff = Date.now() - this.config.rawDataMinutes * 60 * 1000
-    // O(1) amortized trimming using moving head; compact occasionally
     while (
       this.rawHead < this.rawBuffer.length &&
       this.rawBuffer[this.rawHead]?.timestamp <= rawCutoff
@@ -101,10 +142,10 @@ export class TrafficDataSampler {
     ) {
       rawStart++
     }
-    const rawData = this.rawBuffer.slice(rawStart)
+    const rawCount = this.rawBuffer.length - rawStart
 
     if (minutes <= this.config.rawDataMinutes) {
-      return rawData
+      return this.rawBuffer.slice(rawStart)
     }
 
     const compressedCutoffUpper =
@@ -117,20 +158,39 @@ export class TrafficDataSampler {
     ) {
       compressedStart++
     }
+    let compressedEnd = compressedStart
+    while (
+      compressedEnd < this.compressedBuffer.length &&
+      this.compressedBuffer[compressedEnd].timestamp <= compressedCutoffUpper
+    ) {
+      compressedEnd++
+    }
 
-    const compressedData = this.compressedBuffer
-      .slice(compressedStart)
-      .filter((p) => p.timestamp <= compressedCutoffUpper)
-      .map((p) => ({
-        up: p.up,
-        down: p.down,
-        timestamp: p.timestamp,
-        name: formatTrafficName(p.timestamp),
-      }))
+    const compressedCount = compressedEnd - compressedStart
+    const result: ITrafficDataPoint[] = new Array(compressedCount + rawCount)
+    for (let i = 0; i < compressedCount; i++) {
+      const point = this.compressedBuffer[compressedStart + i]
+      result[i] = {
+        up: point.up,
+        down: point.down,
+        timestamp: point.timestamp,
+      }
+    }
+    for (let i = 0; i < rawCount; i++) {
+      result[compressedCount + i] = this.rawBuffer[rawStart + i]
+    }
 
-    return [...compressedData, ...rawData].sort(
-      (a, b) => a.timestamp - b.timestamp,
-    )
+    // Compressed points precede raw ones except across the trim boundary;
+    // sort only when the two ranges actually interleave.
+    if (
+      compressedCount > 0 &&
+      rawCount > 0 &&
+      this.compressedBuffer[compressedEnd - 1].timestamp >
+        this.rawBuffer[rawStart].timestamp
+    ) {
+      result.sort((a, b) => a.timestamp - b.timestamp)
+    }
+    return result
   }
 
   getStats(): ISamplerStats {
@@ -145,7 +205,12 @@ export class TrafficDataSampler {
     }
   }
 
+  getVersion(): number {
+    return this.version
+  }
+
   clear() {
+    this.version++
     this.rawBuffer = []
     this.rawHead = 0
     this.compressedBuffer = []

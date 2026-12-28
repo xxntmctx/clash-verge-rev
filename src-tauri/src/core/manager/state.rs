@@ -10,19 +10,86 @@ use crate::{
 };
 use anyhow::{Context as _, Result};
 use clash_verge_logging::Type;
-use compact_str::CompactString;
+use clash_verge_task::retry::{RetryError, RetryPolicy, retry};
+use futures::{
+    FutureExt as _,
+    future::{Map, Shared},
+};
 use log::Level;
-use scopeguard::defer;
+use std::num::NonZeroUsize;
 use std::path::Path;
+use std::sync::Arc;
 use tauri_plugin_mihomo::MihomoExt as _;
-use tauri_plugin_shell::ShellExt as _;
+use tauri_plugin_shell::process::CommandChild;
+use tokio::task::{JoinError, JoinHandle};
+
+pub(super) fn explain_core_occupancy(error: anyhow::Error) -> anyhow::Error {
+    let detail = error.to_string();
+    if detail.starts_with("process verge-mihomo") && detail.ends_with("; refusing a second core") {
+        error.context(clash_verge_i18n::t!("core.alreadyRunning").into_owned())
+    } else {
+        error
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn sidecar_config_without_tun(yaml: &str) -> Result<std::string::String> {
+    use crate::config::mihomo_yaml;
+    use serde_yaml_ng::{Mapping, Value};
+
+    let mut config: Mapping = serde_yaml_ng::from_str(yaml)?;
+    let tun = config
+        .entry(Value::from("tun"))
+        .or_insert_with(|| Value::Mapping(Mapping::new()));
+    if !tun.is_mapping() {
+        *tun = Value::Mapping(Mapping::new());
+    }
+    tun.as_mapping_mut()
+        .context("invalid Sidecar TUN configuration")?
+        .insert(Value::from("enable"), Value::Bool(false));
+    Ok(mihomo_yaml::serialize(&config)?)
+}
 
 const SIDECAR_READINESS_ATTEMPTS: usize = 30;
 
+#[cfg(target_os = "windows")]
+async fn retry_service_start<Start, StartFuture>(
+    attempts: usize,
+    retry_delay: std::time::Duration,
+    mut start: Start,
+) -> Result<()>
+where
+    Start: FnMut() -> StartFuture + Send,
+    StartFuture: std::future::Future<Output = Result<()>> + Send,
+{
+    let attempts = NonZeroUsize::new(attempts).ok_or_else(|| anyhow::anyhow!("service start failed"))?;
+    retry(RetryPolicy::fixed(attempts, retry_delay), |attempt| {
+        let future = Box::pin(start());
+        async move {
+            future.await.map_err(|error| {
+                logging!(
+                    warn,
+                    Type::Core,
+                    "service start attempt {}/{} failed: {error:#}",
+                    attempt + 1,
+                    attempts
+                );
+                if error
+                    .downcast_ref::<service::ServiceStartRefusal>()
+                    .is_some_and(|refusal| service::StageRequest::is_about_the_bundle(refusal.code))
+                {
+                    RetryError::Stop(error)
+                } else {
+                    RetryError::Retry(error)
+                }
+            })
+        }
+    })
+    .await
+}
+
 impl CoreManager {
-    /// Restores profile selections before callers enable the system proxy.
-    /// The bounded first pass continues in the background, and later calls supersede earlier ones.
-    async fn restore_selected_nodes(&self) {
+    pub(super) async fn restore_selected_nodes(&self) {
         if PROFILE_SELECTIONS_PENDING_COMMIT
             .try_with(|pending| *pending)
             .unwrap_or(false)
@@ -42,26 +109,59 @@ async fn poll_sidecar_readiness<F, Fut>(
     mut probe: F,
 ) -> Result<()>
 where
-    F: FnMut() -> Fut,
-    Fut: std::future::Future<Output = Result<()>>,
+    F: FnMut() -> Fut + Send,
+    Fut: std::future::Future<Output = Result<()>> + Send,
 {
-    let mut last_error = None;
-    for attempt in 0..max_attempts {
-        match probe().await {
-            Ok(()) => return Ok(()),
-            Err(error) => last_error = Some(error),
+    let attempts = NonZeroUsize::new(max_attempts)
+        .context("sidecar readiness was configured with no attempts")
+        .context("Mihomo API did not become ready")?;
+    retry(RetryPolicy::fixed(attempts, retry_delay), |attempt| {
+        let future = probe();
+        async move {
+            future.await.map_err(|error| {
+                logging!(
+                    debug,
+                    Type::Core,
+                    "sidecar readiness probe {}/{} failed: {error:#}",
+                    attempt + 1,
+                    max_attempts
+                );
+                RetryError::Retry(error)
+            })
         }
-        if attempt + 1 < max_attempts {
-            tokio::time::sleep(retry_delay).await;
-        }
-    }
-    Err(last_error
-        .unwrap_or_else(|| anyhow::anyhow!("sidecar readiness was configured with no attempts"))
-        .context("Mihomo API did not become ready"))
+    })
+    .await
+    .context("Mihomo API did not become ready")
 }
 
-fn should_clear_terminated_sidecar(running_mode: &RunningMode, current_pid: Option<u32>, terminated_pid: u32) -> bool {
-    matches!(running_mode, RunningMode::Sidecar) && current_pid == Some(terminated_pid)
+fn should_clear_terminated_sidecar(
+    running_mode: &RunningMode,
+    current_generation: Option<u64>,
+    terminated_generation: u64,
+) -> bool {
+    matches!(running_mode, RunningMode::Sidecar) && current_generation == Some(terminated_generation)
+}
+
+type ShareExitResult = fn(Result<(), JoinError>) -> Result<(), Arc<JoinError>>;
+type SidecarExit = Shared<Map<JoinHandle<()>, ShareExitResult>>;
+
+fn share_exit(exit: JoinHandle<()>) -> SidecarExit {
+    let share_error: ShareExitResult = |result| result.map_err(Arc::new);
+    exit.map(share_error).shared()
+}
+
+#[derive(Debug, Default)]
+pub(super) struct SidecarSession {
+    process: Option<SidecarProcess>,
+    exit: Option<SidecarExit>,
+}
+
+#[derive(Debug)]
+struct SidecarProcess {
+    generation: u64,
+    child: CommandChild,
+    #[cfg(target_os = "windows")]
+    job: OwnedHandle,
 }
 
 #[cfg(target_os = "windows")]
@@ -79,33 +179,55 @@ use {
     },
 };
 
+#[cfg(unix)]
+struct PreviousUmask(libc::mode_t);
+
+#[cfg(unix)]
+impl Drop for PreviousUmask {
+    fn drop(&mut self) {
+        // SAFETY: umask takes a mode by value; this is the mode returned at entry.
+        unsafe { libc::umask(self.0) };
+    }
+}
+
 impl CoreManager {
-    pub async fn get_clash_logs(&self) -> Result<Vec<CompactString>> {
+    pub async fn get_clash_logs(&self) -> Result<Vec<String>> {
         match *self.get_running_mode() {
             RunningMode::Service => service::get_clash_logs_by_service().await,
-            RunningMode::Sidecar => Ok(CLASH_LOGGER.get_logs().await),
+            RunningMode::Sidecar => Ok(CLASH_LOGGER.get_logs()),
             RunningMode::NotRunning => Ok(Vec::new()),
         }
     }
 
+    #[tracing::instrument(skip_all, level = "info", fields(pid = tracing::field::Empty))]
     pub(super) async fn start_core_by_sidecar(&self) -> Result<()> {
-        logging!(info, Type::Core, "Starting core in sidecar mode");
+        self.wait_for_sidecar_exit().await?;
+        let execution = clash_verge_service_ipc::execution::reserve_sidecar()
+            .await
+            .inspect_err(service::record_residual_service)
+            .map_err(explain_core_occupancy)?;
         self.core_stopped();
 
         let sidecar_ipc = dirs::sidecar_ipc_path()?;
         handle::Handle::app_handle()
             .mihomo()
             .update_socket_path(dirs::path_to_str(&sidecar_ipc)?.to_owned())?;
-        let config_file = Config::generate_file(crate::config::ConfigType::Run).await?;
-        let app_handle = handle::Handle::app_handle();
+        #[cfg(target_os = "windows")]
+        let config_file = if crate::core::runstate::RUN_STATE.state().is_admin {
+            Config::generate_file().await?
+        } else {
+            // Reconciliation persists the preference later; the first spawn must already have TUN off.
+            let yaml = sidecar_config_without_tun(&Config::runtime_config_yaml().await?)?;
+            Config::write_runtime_file(&yaml).await?
+        };
+        #[cfg(not(target_os = "windows"))]
+        let config_file = Config::generate_file().await?;
         let clash_core = Config::verge().await.latest_arc().get_valid_clash_core();
         let config_dir = dirs::app_home_dir()?;
-
         #[cfg(unix)]
-        let previous_mask = unsafe { tauri_plugin_clash_verge_sysinfo::libc::umask(0o077) };
-        let command = app_handle
-            .shell()
-            .sidecar(clash_core.as_str())
+        discard_unwritable_core_cache(&config_dir);
+
+        let command = super::core_command(clash_core.as_str())
             .map_err(|error| anyhow::anyhow!("failed to build sidecar command for core {clash_core:?}: {error:#}"))?;
         let command = command.args([
             "-d",
@@ -124,13 +246,22 @@ impl CoreManager {
             "LISTEN_NAMEDPIPE_SDDL",
             crate::core::owner_identity::current_user_pipe_sddl()?,
         );
-        let (mut rx, child) = command.spawn().map_err(|error| {
+        let spawned = {
+            #[cfg(unix)]
+            // SAFETY: 0o077 is a valid file creation mask; umask takes no pointers.
+            let _previous_mask = PreviousUmask(unsafe { libc::umask(0o077) });
+            command.spawn()
+        };
+        let (mut rx, child) = spawned.map_err(|error| {
             anyhow::anyhow!(
                 "failed to start sidecar core {clash_core:?} with config {} and data directory {}: {error:#}",
                 config_file.display(),
                 config_dir.display()
             )
         })?;
+        let (terminated, termination) = tokio::sync::oneshot::channel();
+        let exit = execution.release_after_exit(child.pid(), termination);
+        self.sidecar.lock().exit = Some(share_exit(exit));
         #[cfg(target_os = "windows")]
         let job = {
             match create_and_assign_sidecar_job(child.pid()) {
@@ -152,13 +283,42 @@ impl CoreManager {
             }
         };
 
-        #[cfg(unix)]
-        unsafe {
-            tauri_plugin_clash_verge_sysinfo::libc::umask(previous_mask)
-        };
-
         let pid = child.pid();
-        logging!(trace, Type::Core, "Sidecar started with PID: {}", pid);
+        tracing::Span::current().record("pid", pid);
+
+        // The sidecar has to be drained from the moment it starts. tauri-plugin-shell buffers a
+        // single event, so an unread channel stalls its reader threads and the core blocks on a
+        // full stdout pipe before it ever creates the API socket.
+        let core_readiness_generation = self.mark_core_ready();
+        AsyncHandler::spawn(move || async move {
+            while let Some(event) = rx.recv().await {
+                match event {
+                    tauri_plugin_shell::process::CommandEvent::Stdout(line)
+                    | tauri_plugin_shell::process::CommandEvent::Stderr(line) => {
+                        let message = String::from_utf8_lossy_owned(line);
+                        Logger::global().writer_sidecar_log(Level::Error, &message);
+                        CLASH_LOGGER.append_log(message);
+                    }
+                    tauri_plugin_shell::process::CommandEvent::Terminated(term) => {
+                        let _ = terminated.send(());
+                        let manager = Self::global();
+                        let _ = manager.invalidate_core_readiness_if(core_readiness_generation);
+                        let message = if let Some(code) = term.code {
+                            format!("Process terminated with code: {}", code)
+                        } else if let Some(signal) = term.signal {
+                            format!("Process terminated by signal: {}", signal)
+                        } else {
+                            String::from("Process terminated")
+                        };
+                        Logger::global().writer_sidecar_log(Level::Info, &message);
+                        CLASH_LOGGER.clear_logs();
+                        manager.clear_terminated_sidecar(core_readiness_generation).await;
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+        });
 
         let readiness = poll_sidecar_readiness(SIDECAR_READINESS_ATTEMPTS, SIDECAR_READINESS_INTERVAL, || async {
             tokio::time::timeout(SIDECAR_READINESS_PROBE_TIMEOUT, async {
@@ -180,84 +340,51 @@ impl CoreManager {
             };
         }
 
-        #[cfg(target_os = "windows")]
-        self.set_job_handle(Some(job));
-        self.set_running_child_sidecar(child);
-        let core_readiness_generation = self.mark_core_ready();
+        self.sidecar.lock().process = Some(SidecarProcess {
+            generation: core_readiness_generation,
+            child,
+            #[cfg(target_os = "windows")]
+            job,
+        });
         self.core_started(RunningMode::Sidecar);
         self.restore_selected_nodes().await;
-
-        AsyncHandler::spawn(move || async move {
-            while let Some(event) = rx.recv().await {
-                match event {
-                    tauri_plugin_shell::process::CommandEvent::Stdout(line)
-                    | tauri_plugin_shell::process::CommandEvent::Stderr(line) => {
-                        let message = CompactString::from(&*String::from_utf8_lossy(&line));
-                        Logger::global().writer_sidecar_log(Level::Error, &message);
-                        CLASH_LOGGER.append_log(message).await;
-                    }
-                    tauri_plugin_shell::process::CommandEvent::Terminated(term) => {
-                        let manager = Self::global();
-                        let _ = manager.invalidate_core_readiness_if(core_readiness_generation);
-                        let message = if let Some(code) = term.code {
-                            CompactString::from(format!("Process terminated with code: {}", code))
-                        } else if let Some(signal) = term.signal {
-                            CompactString::from(format!("Process terminated by signal: {}", signal))
-                        } else {
-                            CompactString::from("Process terminated")
-                        };
-                        Logger::global().writer_sidecar_log(Level::Info, &message);
-                        CLASH_LOGGER.clear_logs().await;
-                        manager.clear_terminated_sidecar(pid).await;
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        });
 
         Ok(())
     }
 
-    /// Terminates the sidecar after its caller has successfully cleared the
-    /// system proxy.
-    pub(super) fn stop_core_by_sidecar_unprepared(&self) {
-        logging!(info, Type::Core, "Stopping sidecar");
-        defer! {
-            self.core_stopped();
-        }
-        if let Some(child) = self.take_child_sidecar() {
-            let pid = child.pid();
-
+    pub(super) async fn stop_core_by_sidecar_unprepared(&self) -> Result<()> {
+        let process = self.sidecar.lock().process.take();
+        if let Some(process) = process {
+            let pid = process.child.pid();
             #[cfg(target_os = "windows")]
-            {
-                // Setting the job handle to None clears the stored handle and
-                // closes the previous Windows job handle in `set_job_handle`.
-                self.set_job_handle(None);
-                logging!(
-                    trace,
-                    Type::Core,
-                    "Closed job handle for sidecar process (PID: {})",
-                    pid
-                );
-            }
+            drop(process.job);
 
-            let result = child.kill();
-            logging!(
-                trace,
-                Type::Core,
-                "Sidecar stopped (PID: {:?}, Result: {:?})",
-                pid,
-                result
-            );
+            if let Err(error) = process.child.kill() {
+                logging!(warn, Type::Core, "failed to terminate sidecar PID {pid}: {error:#}");
+            }
         }
+        let result = self.wait_for_sidecar_exit().await;
+        self.core_stopped();
+        result
+    }
+
+    async fn wait_for_sidecar_exit(&self) -> Result<()> {
+        // The lifecycle lock serializes callers. Keep a receipt in the session across timeouts.
+        let exit = self.sidecar.lock().exit.clone();
+        if let Some(exit) = exit {
+            tokio::time::timeout(std::time::Duration::from_secs(5), exit)
+                .await
+                .context("Sidecar has not exited; core handoff is blocked")?
+                .context("Sidecar exit monitoring failed")?;
+            self.sidecar.lock().exit.take();
+        }
+        Ok(())
     }
 
     pub(super) async fn start_core_by_service(&self) -> Result<()> {
-        logging!(info, Type::Core, "Starting core in service mode");
         self.core_starting();
         let service_ipc = dirs::ipc_path()?;
-        let config_file = Config::generate_file(crate::config::ConfigType::Run).await?;
+        let config_file = Config::generate_file().await?;
         handle::Handle::app_handle()
             .mihomo()
             .update_socket_path(dirs::path_to_str(&service_ipc)?.to_owned())?;
@@ -265,35 +392,20 @@ impl CoreManager {
         self.start_core_by_service_with_config(&config_file).await
     }
 
+    #[tracing::instrument(skip_all, level = "info", fields(config_file = %config_file.display()))]
     pub(super) async fn start_core_by_service_with_config(&self, config_file: &Path) -> Result<()> {
-        // 交接时等待 sidecar 释放 ext-controller 通道。
         #[cfg(target_os = "windows")]
         {
             use crate::constants::timing;
-            let mut last_err = None;
-            for attempt in 0..timing::SERVICE_START_RETRIES {
-                match service::run_core_by_service(config_file).await {
-                    Ok(()) => {
-                        self.mark_core_ready();
-                        self.core_started(RunningMode::Service);
-                        self.restore_selected_nodes().await;
-                        return Ok(());
-                    }
-                    Err(e) => {
-                        logging!(
-                            warn,
-                            Type::Core,
-                            "service start attempt {}/{} failed: {}",
-                            attempt + 1,
-                            timing::SERVICE_START_RETRIES,
-                            e
-                        );
-                        last_err = Some(e);
-                        tokio::time::sleep(timing::SERVICE_START_RETRY_DELAY).await;
-                    }
-                }
-            }
-            Err(last_err.unwrap_or_else(|| anyhow::anyhow!("service start failed")))
+            retry_service_start(timing::SERVICE_START_RETRIES, timing::SERVICE_START_RETRY_DELAY, || {
+                service::run_core_by_service(config_file)
+            })
+            .await?;
+            self.mark_core_ready();
+            self.core_started(RunningMode::Service);
+            self.restore_selected_nodes().await;
+            service::request_runtime_provider_sync(timing::RUNTIME_PROVIDER_SYNC_DELAY);
+            Ok(())
         }
 
         #[cfg(not(target_os = "windows"))]
@@ -302,28 +414,124 @@ impl CoreManager {
             self.mark_core_ready();
             self.core_started(RunningMode::Service);
             self.restore_selected_nodes().await;
+            service::request_runtime_provider_sync(crate::constants::timing::RUNTIME_PROVIDER_SYNC_DELAY);
             Ok(())
         }
     }
 
     pub(super) async fn stop_core_by_service(&self) -> Result<()> {
-        logging!(info, Type::Core, "Stopping service");
         service::stop_core_by_service().await?;
         self.core_stopped();
         Ok(())
     }
 
-    async fn clear_terminated_sidecar(&self, terminated_pid: u32) {
+    async fn clear_terminated_sidecar(&self, terminated_generation: u64) {
         let _life = self.lifecycle_lock.lock().await;
-        if !should_clear_terminated_sidecar(&self.get_running_mode(), self.get_running_sidecar_pid(), terminated_pid) {
-            return;
-        }
-
-        let _ = self.take_child_sidecar();
-        #[cfg(target_os = "windows")]
-        self.set_job_handle(None);
+        let process = {
+            let mut session = self.sidecar.lock();
+            let current = session.process.as_ref().map(|process| process.generation);
+            if !should_clear_terminated_sidecar(&self.get_running_mode(), current, terminated_generation) {
+                return;
+            }
+            session.process.take()
+        };
+        drop(process);
         proxy_control::stop_guard().await;
         self.core_stopped();
+        #[cfg(target_os = "macos")]
+        crate::utils::resolve::dns::sync_public_dns().await;
+    }
+}
+
+#[cfg(unix)]
+fn discard_unwritable_core_cache(config_dir: &Path) {
+    let cache = config_dir.join("cache.db");
+    // Appending neither creates nor truncates, so this only asks whether a write would be allowed.
+    match std::fs::OpenOptions::new().append(true).open(&cache) {
+        Ok(_) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+            // Unlinking is governed by the directory, which the current user owns.
+            match std::fs::remove_file(&cache) {
+                Ok(()) => logging!(
+                    info,
+                    Type::Core,
+                    "Discarded a core cache the current user cannot write: {}",
+                    cache.display()
+                ),
+                Err(error) => logging!(
+                    warn,
+                    Type::Core,
+                    "Failed to discard the unwritable core cache {}: {error}",
+                    cache.display()
+                ),
+            }
+        }
+        Err(error) => logging!(
+            warn,
+            Type::Core,
+            "Failed to probe the core cache {}: {error}",
+            cache.display()
+        ),
+    }
+}
+
+#[cfg(all(test, unix))]
+mod core_cache_tests {
+    use super::discard_unwritable_core_cache;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    fn scratch(name: &str) -> anyhow::Result<std::path::PathBuf> {
+        let root = std::env::temp_dir().join(format!("clash-verge-core-cache-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        Ok(root)
+    }
+
+    #[test]
+    fn an_unwritable_cache_is_discarded() -> anyhow::Result<()> {
+        // root ignores the permission bits, so the probe cannot fail there.
+        if unsafe { tauri_plugin_clash_verge_sysinfo::libc::geteuid() } == 0 {
+            return Ok(());
+        }
+        let root = scratch("unwritable")?;
+        let cache = root.join("cache.db");
+        std::fs::write(&cache, b"stale")?;
+        std::fs::set_permissions(&cache, std::fs::Permissions::from_mode(0o444))?;
+
+        discard_unwritable_core_cache(&root);
+
+        assert!(!cache.exists(), "an unwritable cache must not be handed to the core");
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_writable_cache_is_kept() -> anyhow::Result<()> {
+        let root = scratch("writable")?;
+        let cache = root.join("cache.db");
+        std::fs::write(&cache, b"live")?;
+
+        discard_unwritable_core_cache(&root);
+
+        assert_eq!(
+            std::fs::read(&cache)?,
+            b"live",
+            "a writable cache carries the stored selections and must survive"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn a_missing_cache_is_not_an_error() -> anyhow::Result<()> {
+        let root = scratch("missing")?;
+
+        discard_unwritable_core_cache(&root);
+
+        assert!(!root.join("cache.db").exists());
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 }
 
@@ -338,6 +546,20 @@ mod readiness_tests {
         },
         time::Duration,
     };
+
+    #[test]
+    fn core_occupancy_explanation_preserves_the_original_error() {
+        for detail in [
+            "process verge-mihomo remains after IPC failure; refusing a second core",
+            "process verge-mihomo-alpha.exe (PID 123) is still running; refusing a second core",
+        ] {
+            let error = super::explain_core_occupancy(anyhow::anyhow!(detail));
+            assert_eq!(error.to_string(), clash_verge_i18n::t!("core.alreadyRunning"));
+            assert_eq!(error.root_cause().to_string(), detail);
+        }
+        let error = super::explain_core_occupancy(anyhow::anyhow!("could not inspect remaining cores"));
+        assert_eq!(error.to_string(), "could not inspect remaining cores");
+    }
 
     #[tokio::test]
     async fn sidecar_readiness_poll_is_bounded_and_accepts_a_real_api_response() -> anyhow::Result<()> {
@@ -501,7 +723,6 @@ mod tests {
 
     #[test]
     fn returns_err_for_invalid_pid() {
-        // Windows PIDs are multiples of four; this one is effectively impossible.
         let result = create_and_assign_sidecar_job(0xFFFF_FFFC);
         assert!(result.is_err(), "expected Err for a non-existent PID");
     }

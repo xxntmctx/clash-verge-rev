@@ -76,28 +76,24 @@ pub async fn build_new_window() -> Result<WebviewWindow, String> {
 
     let initial_script = build_window_initial_script(initial_theme_mode, DARK_BACKGROUND_HEX, LIGHT_BACKGROUND_HEX);
 
-    let mut builder = tauri::WebviewWindowBuilder::new(
-        app_handle,
-        "main", /* the unique window label */
-        tauri::WebviewUrl::App(start_page.into()),
-    )
-    .title("Clash Verge")
-    .center()
-    .decorations(DEFAULT_DECORATIONS)
-    .fullscreen(false)
-    .inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
-    .min_inner_size(MINIMAL_WIDTH, MINIMAL_HEIGHT)
-    .visible(false) // 等待主题色准备好后再展示，避免启动色差
-    .initialization_script(&initial_script)
-    .general_autofill_enabled(false) // 禁用自动填充
-    .on_page_load(move |window, payload| {
-        if payload.event() != PageLoadEvent::Finished {
-            return;
-        }
+    let mut builder = tauri::WebviewWindowBuilder::new(app_handle, "main", tauri::WebviewUrl::App(start_page.into()))
+        .title("Clash Verge")
+        .center()
+        .decorations(DEFAULT_DECORATIONS)
+        .fullscreen(false)
+        .inner_size(DEFAULT_WIDTH, DEFAULT_HEIGHT)
+        .min_inner_size(MINIMAL_WIDTH, MINIMAL_HEIGHT)
+        .visible(false)
+        .initialization_script(&initial_script)
+        .general_autofill_enabled(false)
+        .on_page_load(move |window, payload| {
+            if payload.event() != PageLoadEvent::Finished {
+                return;
+            }
 
-        logging_error!(Type::Window, window.show());
-        logging_error!(Type::Window, window.set_focus());
-    });
+            logging_error!(Type::Window, window.show());
+            logging_error!(Type::Window, window.set_focus());
+        });
 
     if let Some(theme) = resolved_theme {
         builder = builder.theme(Some(theme));
@@ -127,7 +123,6 @@ pub fn take_webview_needs_reload() -> bool {
     WEBVIEW_NEEDS_RELOAD.swap(false, std::sync::atomic::Ordering::SeqCst)
 }
 
-///
 /// macOS may kill hidden WebContent under memory pressure. Clean orphaned Mihomo subscriptions,
 /// reload visible webviews immediately, and defer a hidden main-window reload until activation.
 /// Registering this callback replaces Tauri's default automatic reload.
@@ -159,7 +154,7 @@ pub fn on_web_content_process_terminated(webview: &tauri::Webview) {
     // Clean before reload so cleanup cannot remove subscriptions created by the new page.
     let webview = webview.clone();
     crate::process::AsyncHandler::spawn(move || async move {
-        if let Err(err) = handle::Handle::mihomo().clear_all_ws_connections().await {
+        if let Err(err) = handle::Handle::mihomo().clear_all_ws_connections() {
             logging!(warn, Type::Window, "清理 Mihomo WebSocket 连接失败: {err}");
         } else {
             logging!(info, Type::Window, "已清理全部 Mihomo WebSocket 连接");

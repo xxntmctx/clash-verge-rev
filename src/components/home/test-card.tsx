@@ -1,32 +1,30 @@
 import {
-  DndContext,
-  closestCenter,
+  DragDropProvider,
   PointerSensor,
-  useSensor,
-  useSensors,
-  DragEndEvent,
-  DragOverlay,
-} from '@dnd-kit/core'
-import { SortableContext } from '@dnd-kit/sortable'
+  type DragEndEvent,
+} from '@dnd-kit/react'
+import { isSortable } from '@dnd-kit/react/sortable'
 import { Add, NetworkCheck } from '@mui/icons-material'
-import { Box, IconButton, Tooltip, alpha, styled, Grid } from '@mui/material'
-import { emit } from '@tauri-apps/api/event'
+import { Box, IconButton, Tooltip, alpha, styled } from '@mui/material'
 import { nanoid } from 'nanoid'
 import { useEffect, useRef, useMemo, useCallback } from 'react'
 import { useTranslation } from 'react-i18next'
 
-// test icons
 import apple from '@/assets/image/test/apple.svg?raw'
 import github from '@/assets/image/test/github.svg?raw'
 import google from '@/assets/image/test/google.svg?raw'
 import youtube from '@/assets/image/test/youtube.svg?raw'
+import { SortableItem } from '@/components/base'
 import { TestItem } from '@/components/test/test-item'
-import { TestViewer, TestViewerRef } from '@/components/test/test-viewer'
+import { TestViewer, type TestViewerRef } from '@/components/test/test-viewer'
 import { useVerge } from '@/hooks/use-verge'
+import { emitTestAll } from '@/services/bus'
+import { showNotice } from '@/services/notice-service'
 
 import { EnhancedCard } from './enhanced-card'
 
-// 自定义滚动条样式
+const TEST_LIST_SENSORS = [PointerSensor]
+
 const ScrollBox = styled(Box)(({ theme }) => ({
   maxHeight: '180px',
   overflowY: 'auto',
@@ -40,7 +38,6 @@ const ScrollBox = styled(Box)(({ theme }) => ({
   },
 }))
 
-// 默认测试列表，移到组件外部避免重复创建
 const DEFAULT_TEST_LIST = [
   {
     uid: nanoid(),
@@ -70,20 +67,13 @@ const DEFAULT_TEST_LIST = [
 
 export const TestCard = () => {
   const { t } = useTranslation()
-  const sensors = useSensors(
-    useSensor(PointerSensor, {
-      activationConstraint: { distance: 8 },
-    }),
-  )
   const { verge, mutateVerge, patchVerge } = useVerge()
   const viewerRef = useRef<TestViewerRef>(null)
 
-  // 使用useMemo优化测试列表，避免每次渲染重新计算
   const testList = useMemo(() => {
     return verge?.test_list ?? DEFAULT_TEST_LIST
   }, [verge?.test_list])
 
-  // 使用useCallback优化函数引用，避免不必要的重新渲染
   const onTestListItemChange = useCallback(
     (uid: string, patch?: Partial<IVergeTestItem>) => {
       if (!patch) {
@@ -95,80 +85,93 @@ export const TestCard = () => {
         x.uid === uid ? { ...x, ...patch } : x,
       )
 
-      mutateVerge({ ...verge, test_list: newList }, false)
+      mutateVerge((prev) => ({ ...prev, test_list: newList }))
     },
-    [testList, verge, mutateVerge],
+    [testList, mutateVerge],
   )
 
   const onDeleteTestListItem = useCallback(
     (uid: string) => {
       const newList = testList.filter((x) => x.uid !== uid)
-      patchVerge({ test_list: newList })
-      mutateVerge({ ...verge, test_list: newList }, false)
+      patchVerge({ test_list: newList }).catch(showNotice.error)
+      mutateVerge((prev) => ({ ...prev, test_list: newList }))
     },
-    [testList, verge, patchVerge, mutateVerge],
+    [testList, patchVerge, mutateVerge],
   )
 
   const onDragEnd = useCallback(
     async (event: DragEndEvent) => {
-      const { active, over } = event
-      if (!over || active.id === over.id) return
+      const { operation, canceled } = event
+      const { source, target } = operation
 
-      const old_index = testList.findIndex((x) => x.uid === active.id)
-      const new_index = testList.findIndex((x) => x.uid === over.id)
+      if (canceled || !target || !isSortable(source)) return
 
-      if (old_index >= 0 && new_index >= 0) {
-        const newList = [...testList]
-        const [removed] = newList.splice(old_index, 1)
-        newList.splice(new_index, 0, removed)
+      const { index: newIndex, initialIndex: oldIndex } = source.sortable
+      if (
+        oldIndex < 0 ||
+        newIndex < 0 ||
+        oldIndex >= testList.length ||
+        newIndex >= testList.length ||
+        oldIndex === newIndex
+      ) {
+        return
+      }
 
-        // 优化：先本地更新，再异步 patch，避免UI卡死
-        mutateVerge({ ...verge, test_list: newList }, false)
-        const patchFn = () => {
-          try {
-            patchVerge({ test_list: newList })
-          } catch {}
-        }
-        if (window.requestIdleCallback) {
-          window.requestIdleCallback(patchFn)
-        } else {
-          setTimeout(patchFn, 0)
-        }
+      const activeId = testList[oldIndex].uid
+      const overId = testList[newIndex].uid
+
+      if (activeId == null || overId == null || activeId === overId) return
+
+      const newList = [...testList]
+      const [removed] = newList.splice(oldIndex, 1)
+      newList.splice(newIndex, 0, removed)
+
+      mutateVerge((prev) => ({ ...prev, test_list: newList }))
+      const patchFn = () => {
+        patchVerge({ test_list: newList }).catch(showNotice.error)
+      }
+      if (window.requestIdleCallback) {
+        window.requestIdleCallback(patchFn)
+      } else {
+        setTimeout(patchFn, 0)
       }
     },
-    [testList, verge, mutateVerge, patchVerge],
+    [testList, mutateVerge, patchVerge],
   )
 
-  // 仅在verge首次加载时初始化测试列表
   useEffect(() => {
     if (verge && !verge.test_list) {
-      patchVerge({ test_list: DEFAULT_TEST_LIST })
+      patchVerge({ test_list: DEFAULT_TEST_LIST }).catch(showNotice.error)
     }
   }, [verge, patchVerge])
 
-  // 使用useMemo优化UI内容，减少渲染计算
   const renderTestItems = useMemo(
     () => (
-      <Grid container spacing={1} columns={12}>
-        <SortableContext items={testList.map((x) => x.uid)}>
-          {testList.map((item) => (
-            <Grid key={item.uid} size={3}>
-              <TestItem
-                id={item.uid}
-                itemData={item}
-                onEdit={() => viewerRef.current?.edit(item)}
-                onDelete={onDeleteTestListItem}
-              />
-            </Grid>
-          ))}
-        </SortableContext>
-      </Grid>
+      <Box
+        sx={{
+          mb: 1.5,
+          display: 'grid',
+          gridTemplateColumns: 'repeat(auto-fill, minmax(80px, 1fr))',
+          gap: 1,
+          px: 1,
+        }}
+      >
+        {testList.map((item, index) => (
+          <SortableItem key={item.uid} id={item.uid!} index={index}>
+            <TestItem
+              itemData={item}
+              onEdit={() => viewerRef.current?.edit(item)}
+              onDelete={onDeleteTestListItem}
+            />
+          </SortableItem>
+        ))}
+      </Box>
     ),
     [testList, onDeleteTestListItem],
   )
 
   const handleTestAll = useCallback(() => {
-    emit('verge://test-all')
+    emitTestAll()
   }, [])
 
   const handleCreateTest = useCallback(() => {
@@ -195,14 +198,9 @@ export const TestCard = () => {
       }
     >
       <ScrollBox>
-        <DndContext
-          sensors={sensors}
-          collisionDetection={closestCenter}
-          onDragEnd={onDragEnd}
-        >
+        <DragDropProvider sensors={TEST_LIST_SENSORS} onDragEnd={onDragEnd}>
           {renderTestItems}
-          <DragOverlay />
-        </DndContext>
+        </DragDropProvider>
       </ScrollBox>
 
       <TestViewer ref={viewerRef} onChange={onTestListItemChange} />

@@ -1,26 +1,38 @@
-//! Reconciles TUN with current Core and Service availability.
+use crate::core::notify::NoticeStatus;
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{
+    mem::DropGuard,
+    sync::{
+        LazyLock,
+        atomic::{AtomicBool, Ordering},
+    },
+};
 
 use clash_verge_logging::{Type, logging};
-use scopeguard::defer;
+use clash_verge_task::scheduled_task::{self, CoalescingJob};
 
 use crate::{
     config::{Config, IVerge},
     core::{handle::Handle, manager::RunningMode, runstate::RUN_STATE},
+    process::AsyncHandler,
 };
 
-/// Prevents recursive runtime disable writes.
 static DISABLING_TUN: AtomicBool = AtomicBool::new(false);
 
-/// Suppress TUN for this Windows session when startup confirms the Service is absent.
-/// The saved preference remains available for a later Service install.
-pub async fn reconcile_startup_tun_availability() {
-    if !cfg!(target_os = "windows") {
-        return;
-    }
+static TUN_RECONCILE: LazyLock<CoalescingJob> = LazyLock::new(|| {
+    AsyncHandler::start_driver(scheduled_task::coalescing(reconcile_tun_availability, || {
+        logging!(error, Type::Core, "TUN reconciliation panicked");
+    }))
+});
 
-    // Read fresh state after prior config writes complete.
+pub(crate) fn request_tun_reconciliation() {
+    // The internal disable can publish Run State as part of its own effects.
+    if !DISABLING_TUN.load(Ordering::Acquire) {
+        TUN_RECONCILE.request();
+    }
+}
+
+pub async fn reconcile_startup_tun_availability() {
     let _config_write = Config::lock_config_write().await;
     let tun_enabled = Config::verge().await.data_arc().enable_tun_mode.unwrap_or(false);
     if !RUN_STATE.state().startup_tun_should_be_disabled(tun_enabled) {
@@ -30,27 +42,25 @@ pub async fn reconcile_startup_tun_availability() {
     logging!(
         info,
         Type::Setup,
-        "Windows Service is not installed; suppressing TUN mode so the Core can start on Sidecar"
+        "Service is not installed; turning TUN mode off so the Core can start on Sidecar"
     );
-    Config::suppress_tun_for_session().await;
+    // Write the preference only: a patch would reach update_config_checked, which with no Core to
+    // reload starts one ahead of the rest of startup, and rolls the write back if that fails.
+    if let Err(error) = Config::disable_tun_and_persist().await {
+        logging!(error, Type::Setup, "failed to turn TUN mode off at startup: {error:#}");
+    }
 }
 
-/// Disable TUN when the current settled Run State cannot support it.
 pub async fn reconcile_tun_availability() {
     if DISABLING_TUN.load(Ordering::Acquire) {
         return;
     }
 
-    // Re-read state and committed config after prior writes complete.
     let config_write = Config::lock_config_write().await;
     let state = RUN_STATE.state();
 
-    // Startup uses the narrower session-suppression path above.
+    // Startup uses the narrower path above, before a Core is running.
     if matches!(state.mode, RunningMode::NotRunning) {
-        return;
-    }
-
-    if Config::tun_suppressed_for_session() {
         return;
     }
 
@@ -60,11 +70,10 @@ pub async fn reconcile_tun_availability() {
         return;
     }
 
-    // The flag coalesces newly spawned tasks while the config lock serializes writers.
     DISABLING_TUN.store(true, Ordering::Release);
-    defer! {
+    let _disabling_tun = DropGuard::new((), |()| {
         DISABLING_TUN.store(false, Ordering::Release);
-    }
+    });
 
     logging!(
         info,
@@ -76,12 +85,11 @@ pub async fn reconcile_tun_availability() {
         ..IVerge::default()
     };
 
-    // Skip recursive reconciliation for this internal patch.
     match super::apply_verge_patch_locked(&config_write, &patch, false).await {
-        Ok(()) => Handle::notice_message("tun_mode::auto_disabled", ""),
+        Ok(()) => Handle::notice(NoticeStatus::TunModeAutoDisabled, ""),
         Err(error) => {
             logging!(error, Type::Core, "failed to turn TUN mode off: {error:#}");
-            Handle::notice_message("tun_mode::auto_disable_failed", "");
+            Handle::notice(NoticeStatus::TunModeAutoDisableFailed, "");
         }
     }
 }

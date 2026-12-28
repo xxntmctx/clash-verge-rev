@@ -1,13 +1,23 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![deny(clippy::expect_used, clippy::unwrap_used)]
 
-use std::{
-    process::ExitCode,
-    sync::atomic::{AtomicUsize, Ordering},
-};
+use std::process::ExitCode;
+#[cfg(not(all(feature = "perf-harness", target_os = "macos")))]
+use std::sync::atomic::{AtomicUsize, Ordering};
 
+#[cfg(all(feature = "perf-harness", target_os = "macos"))]
+#[path = "../../scripts/perf/app.rs"]
+mod perf;
+
+#[cfg(all(feature = "perf-harness", target_os = "macos"))]
 fn main() -> ExitCode {
-    let default_parallelism = std::thread::available_parallelism().map(|n| n.get()).unwrap_or(1);
-    let worker_limit = std::cmp::min(default_parallelism, 8);
+    perf::run()
+}
+
+#[cfg(not(all(feature = "perf-harness", target_os = "macos")))]
+fn main() -> ExitCode {
+    let default_parallelism = std::thread::available_parallelism().map_or(1, |n| n.get());
+    let worker_limit = std::cmp::min(default_parallelism, 4);
     let blocking_limit = 2 * worker_limit;
 
     #[allow(clippy::unwrap_used)]
@@ -24,9 +34,6 @@ fn main() -> ExitCode {
         .unwrap();
     let tokio_handle = tokio_runtime.handle();
     tauri::async_runtime::set(tokio_handle.clone());
-
-    #[cfg(feature = "tokio-trace")]
-    console_subscriber::init();
 
     app_lib::run()
 }

@@ -2,24 +2,21 @@ use crate::core::{CoreManager, handle, manager::RunningMode};
 use anyhow::Result;
 use async_trait::async_trait;
 use clash_verge_logging::{Type, logging};
-use once_cell::sync::OnceCell;
 use std::{
     fs,
     path::{Path, PathBuf},
 };
 use tauri::Manager as _;
 
-#[cfg(not(feature = "verge-dev"))]
+#[cfg(not(debug_assertions))]
 pub static APP_ID: &str = "io.github.clash-verge-rev.clash-verge-rev";
-#[cfg(not(feature = "verge-dev"))]
+#[cfg(not(debug_assertions))]
 pub static BACKUP_DIR: &str = "clash-verge-rev-backup";
 
-#[cfg(feature = "verge-dev")]
+#[cfg(debug_assertions)]
 pub static APP_ID: &str = "io.github.clash-verge-rev.clash-verge-rev.dev";
-#[cfg(feature = "verge-dev")]
+#[cfg(debug_assertions)]
 pub static BACKUP_DIR: &str = "clash-verge-rev-backup-dev";
-
-pub static PORTABLE_FLAG: OnceCell<bool> = OnceCell::new();
 
 pub static CLASH_CONFIG: &str = "config.yaml";
 pub static VERGE_CONFIG: &str = "verge.yaml";
@@ -27,66 +24,15 @@ pub static PROFILE_YAML: &str = "profiles.yaml";
 /// Marks that the one-shot raise of too-short auto-update intervals has already run.
 pub static UPDATE_INTERVAL_MIGRATED: &str = ".update-interval-migrated";
 
-pub fn init_portable_flag() -> Result<()> {
-    use tauri::utils::platform::current_exe;
-
-    let app_exe = current_exe()?;
-    if let Some(dir) = app_exe.parent() {
-        let dir = PathBuf::from(dir).join(".config/PORTABLE");
-
-        if dir.exists() {
-            PORTABLE_FLAG.get_or_init(|| true);
-        }
-    }
-    PORTABLE_FLAG.get_or_init(|| false);
-    Ok(())
-}
-
+/// Uses the same platform data resolver as Tauri, including before its handle exists.
 pub fn app_home_dir() -> Result<PathBuf> {
-    use tauri::utils::platform::current_exe;
-
-    let flag = PORTABLE_FLAG.get().unwrap_or(&false);
-    if *flag {
-        let app_exe = current_exe()?;
-        let app_exe = dunce::canonicalize(app_exe)?;
-        let app_dir = app_exe
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("failed to get the portable app dir"))?;
-        return Ok(PathBuf::from(app_dir).join(".config").join(APP_ID));
-    }
-
-    // Directory helpers can run before the Tauri handle is initialized.
-    let app_handle = handle::Handle::app_handle();
-
-    match app_handle.path().data_dir() {
-        Ok(dir) => Ok(dir.join(APP_ID)),
-        Err(e) => {
-            logging!(error, Type::File, "Failed to get the app home directory: {e}");
-            Err(anyhow::anyhow!("Failed to get the app homedirectory"))
-        }
-    }
+    ::dirs::data_dir()
+        .map(|root| root.join(APP_ID))
+        .ok_or_else(|| anyhow::anyhow!("Failed to get the app home directory"))
 }
 
 pub fn preinit_app_data_dir() -> Result<PathBuf> {
-    if PORTABLE_FLAG.get().copied().unwrap_or(false) {
-        let executable = std::env::current_exe()?;
-        let parent = executable
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("portable executable has no parent directory"))?;
-        return Ok(parent.join(".config").join(APP_ID));
-    }
-
-    #[cfg(target_os = "macos")]
-    let root = PathBuf::from(std::env::var_os("HOME").ok_or_else(|| anyhow::anyhow!("HOME is unavailable"))?)
-        .join("Library/Application Support");
-    #[cfg(target_os = "linux")]
-    let root = std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap_or_default()).join(".local/share"));
-    #[cfg(windows)]
-    let root = PathBuf::from(std::env::var_os("APPDATA").ok_or_else(|| anyhow::anyhow!("APPDATA is unavailable"))?);
-
-    Ok(root.join(APP_ID))
+    app_home_dir()
 }
 
 pub fn app_resources_dir() -> Result<PathBuf> {
@@ -126,6 +72,37 @@ pub fn find_target_icons(target: &str) -> Result<Option<String>> {
         });
 
     icon_path.map(|path| path_to_str(&path).map(|s| s.into())).transpose()
+}
+
+/// Downloaded cores sit beside the app home, which is the core's own home dir and writable by subscriptions.
+pub fn clash_core_path(core: &str) -> Result<PathBuf> {
+    anyhow::ensure!(
+        crate::config::IVerge::VALID_CLASH_CORES.contains(&core),
+        "invalid clash core: {core}"
+    );
+    let name = format!("{core}{}", std::env::consts::EXE_SUFFIX);
+    if core == crate::config::IVerge::BUNDLED_CLASH_CORE {
+        Ok(tauri::utils::platform::external_bin_dir()?.join(name))
+    } else {
+        ::dirs::data_dir()
+            .map(|root| root.join(format!("{APP_ID}-cores")).join(name))
+            .ok_or_else(|| anyhow::anyhow!("Failed to get the core directory"))
+    }
+}
+
+/// Earlier versions bundled every core beside the app, and an in-place Windows upgrade leaves it there.
+pub fn adopt_legacy_core(core: &str) -> Result<()> {
+    let target = clash_core_path(core)?;
+    let legacy = std::env::current_exe()?.with_file_name(format!("{core}{}", std::env::consts::EXE_SUFFIX));
+    anyhow::ensure!(legacy.is_file(), "no bundled copy of {core}");
+    if let Some(directory) = target.parent() {
+        fs::create_dir_all(directory)?;
+    }
+    // Renamed into place so an interrupted copy never counts as an installed core.
+    let staged = target.with_extension("tmp");
+    fs::copy(legacy, &staged)?;
+    fs::rename(staged, target)?;
+    Ok(())
 }
 
 pub fn app_logs_dir() -> Result<PathBuf> {
@@ -273,9 +250,9 @@ fn sidecar_ipc_path_for(
 
     let root = std::ffi::CStr::from_bytes_until_nul(&buffer)
         .map_err(|_| anyhow::anyhow!("macOS per-user temporary directory is not NUL-terminated"))?;
-    #[cfg(feature = "verge-dev")]
+    #[cfg(debug_assertions)]
     let filename = "verge-mihomo-dev.sock";
-    #[cfg(not(feature = "verge-dev"))]
+    #[cfg(not(debug_assertions))]
     let filename = "verge-mihomo.sock";
     let path = PathBuf::from(OsStr::from_bytes(root.to_bytes())).join(filename);
 
@@ -292,7 +269,7 @@ fn sidecar_ipc_path_for(
 
 #[cfg(windows)]
 fn sidecar_ipc_path_for(_app_root: &std::path::Path, identity: &clash_verge_service_ipc::OwnerIdentity) -> PathBuf {
-    PathBuf::from(sidecar_pipe_name(identity, cfg!(feature = "verge-dev")))
+    PathBuf::from(sidecar_pipe_name(identity, cfg!(debug_assertions)))
 }
 
 #[cfg(any(windows, test))]
@@ -339,9 +316,9 @@ mod ipc_tests {
 
         assert!(!path.starts_with(app_root));
         assert!(path.as_os_str().as_bytes().len() < 104);
-        #[cfg(feature = "verge-dev")]
+        #[cfg(debug_assertions)]
         assert_eq!(path.file_name(), Some(OsStr::new("verge-mihomo-dev.sock")));
-        #[cfg(not(feature = "verge-dev"))]
+        #[cfg(not(debug_assertions))]
         assert_eq!(path.file_name(), Some(OsStr::new("verge-mihomo.sock")));
         assert_eq!(path, sidecar_ipc_path_for(Path::new("/different/root"), &identity)?);
         assert!(path.parent().is_some_and(Path::is_dir));
@@ -366,7 +343,7 @@ mod ipc_tests {
             path,
             Path::new(&format!(
                 r"\\.\pipe\verge-mihomo-sidecar-{}-{}",
-                if cfg!(feature = "verge-dev") { "dev" } else { "release" },
+                if cfg!(debug_assertions) { "dev" } else { "release" },
                 clash_verge_service_ipc::owner_key(&identity)
             ))
         );
@@ -383,7 +360,7 @@ impl PathBufExec for PathBuf {
     async fn remove_if_exists(&self) -> Result<()> {
         if self.exists() {
             tokio::fs::remove_file(self).await?;
-            logging!(info, Type::File, "Removed file: {:?}", self);
+            logging!(debug, Type::File, "Removed file: {:?}", self);
         }
         Ok(())
     }

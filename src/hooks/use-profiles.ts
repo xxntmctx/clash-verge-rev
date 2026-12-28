@@ -1,7 +1,10 @@
 import { useCallback, useRef } from 'react'
 
-import { getProfiles, patchProfile, patchProfilesConfig } from '@/services/cmds'
-import { setCacheDataAsync, useQuery } from '@/services/query-client'
+import type { ProfilePatch } from '@/services/bindings'
+import { getProfiles, patchProfile } from '@/services/cmds'
+import { mutate } from '@/services/mutate'
+import { profilesQueryKey } from '@/services/profiles'
+import { useQuery } from '@/services/query-client'
 import { debugLog } from '@/utils/debug'
 
 export const useProfiles = () => {
@@ -11,7 +14,7 @@ export const useProfiles = () => {
     error,
     isFetching: isValidating,
   } = useQuery({
-    queryKey: ['getProfiles'],
+    queryKey: profilesQueryKey,
     queryFn: async () => {
       const data = await getProfiles()
       debugLog(
@@ -34,33 +37,14 @@ export const useProfiles = () => {
     await refetchRef.current()
   }, [])
 
-  const patchProfiles = useCallback(
-    async (value: Partial<IProfilesConfig>) => {
-      try {
-        const outcome = await patchProfilesConfig(value)
-
-        if (outcome.status === 'valid') {
-          await setCacheDataAsync<IProfilesConfig>(
-            ['getProfiles'],
-            (current) => (current ? { ...current, ...value } : current),
-          )
-        } else if (outcome.status !== 'busy') {
-          await mutateProfiles()
-        }
-
-        return outcome
-      } catch (error) {
-        await mutateProfiles()
-        throw error
-      }
-    },
-    [mutateProfiles],
-  )
-
   const patchCurrent = useCallback(
-    async (value: Partial<IProfileItem>) => {
+    async (value: ProfilePatch) => {
       if (profiles?.current) {
-        await patchProfile(profiles.current, value)
+        const uid = profiles.current
+        await mutate(() => patchProfile(uid, value), {
+          id: `patch-profile:${uid}`,
+          errorNotice: false,
+        })
         void mutateProfiles()
       }
     },
@@ -70,12 +54,10 @@ export const useProfiles = () => {
   return {
     profiles,
     current: profiles?.items?.find((p) => p && p.uid === profiles.current),
-    patchProfiles,
     patchCurrent,
     mutateProfiles,
-    // 新增故障检测状态
     isLoading: isValidating,
     error,
-    isStale: !profiles && !error && !isValidating, // 检测是否处于异常状态
+    isStale: !profiles && !error && !isValidating,
   }
 }
